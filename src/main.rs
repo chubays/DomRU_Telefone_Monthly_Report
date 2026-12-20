@@ -5,7 +5,7 @@ use regex::Regex;
 use reqwest::blocking::Client;
 use serde::Deserialize;
 use serde_json::Value;
-use std::{collections::BTreeMap, fs::File, io::Write, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, fs::File, path::PathBuf, time::Duration};
 
 #[derive(Parser)]
 #[command(name = "domru-monthly-report", about = "Monthly Dom.ru telephony cost report")]
@@ -291,7 +291,7 @@ fn write_report(path: &PathBuf, depts: &[Department], costs: &BTreeMap<u64, Cost
         writer.write_record([d.name.clone(), money(c.employees), money(c.departments), money(c.subscription), money(c.calls), money(c.numbers), money(c.employees+c.departments+c.subscription+c.calls+c.numbers)])?;
     }
     if let Some(c) = costs.get(&0) {
-        if c.calls != 0 { writer.write_record(["НЕ СОПОСТАВЛЕНО", "0.00", "0.00", "0.00", money(c.calls), "0.00", money(c.calls)])?; }
+        if c.calls != 0 { writer.write_record(vec!["НЕ СОПОСТАВЛЕНО".to_owned(), "0.00".to_owned(), "0.00".to_owned(), "0.00".to_owned(), money(c.calls), "0.00".to_owned(), money(c.calls)])?; }
     }
     writer.flush()?;
     Ok(())
