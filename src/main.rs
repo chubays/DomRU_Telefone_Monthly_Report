@@ -1,7 +1,9 @@
 use aes_gcm::{aead::{Aead, KeyInit}, Aes256Gcm, Nonce};
 use anyhow::{anyhow, ensure, Context, Result};
-use chrono::NaiveDate;
+use chrono::{Datelike, Local, NaiveDate};
 use clap::Parser;
+use egui_extras::DatePickerButton;
+use jiff::civil::Date as CalendarDate;
 use regex::Regex;
 use rand::{rngs::OsRng, RngCore};
 use reqwest::blocking::Client;
@@ -25,7 +27,7 @@ struct Args {
     /// Output Excel report
     #[arg(long, default_value = "report.xlsx")]
     output: PathBuf,
-    /// API period parameter (used unless explicit dates are provided)
+    /// Report period: today, yesterday, this_week, last_week, this_month, or last_month
     #[arg(long, default_value = "last_month")]
     period: String,
     /// Start date as YYYYMMDD
@@ -61,6 +63,19 @@ struct AppSettings {
 }
 
 const SETTINGS_PATH: &str = "configs/domru.json";
+const REPORT_PERIODS: [(&str, &str); 6] = [
+    ("today", "Сегодня"),
+    ("yesterday", "Вчера"),
+    ("this_week", "Текущая неделя"),
+    ("last_week", "Прошлая неделя"),
+    ("this_month", "Текущий месяц"),
+    ("last_month", "Прошлый месяц"),
+];
+
+fn report_period_label(value: &str) -> &str {
+    REPORT_PERIODS.iter().find(|(period, _)| *period == value)
+        .map(|(_, label)| *label).unwrap_or(value)
+}
 
 fn main() {
     if std::env::args_os().len() > 1 {
@@ -102,8 +117,9 @@ struct ReportApp {
     api_url: String,
     api_key: String,
     period: String,
-    start: String,
-    end: String,
+    custom_period: bool,
+    start_date: CalendarDate,
+    end_date: CalendarDate,
     status: String,
     editor_open: bool,
     editor_tab: EditorTab,
@@ -116,10 +132,14 @@ struct ReportApp {
 enum EditorTab { #[default] Departments, Phones }
 
 impl Default for ReportApp {
-    fn default() -> Self { Self {
+    fn default() -> Self {
+        let today = Local::now().date_naive();
+        let start_date = CalendarDate::new(today.year(), today.month() as i8, today.day() as i8)
+            .expect("системная дата должна быть корректной");
+        Self {
         invoice: String::new(), departments: "configs/departments.csv".into(), phones: "configs/phones.csv".into(),
         output: "report.xlsx".into(), api_url: String::new(), api_key: String::new(), period: "last_month".into(),
-        start: String::new(), end: String::new(), status: String::new(), editor_open: false,
+        custom_period: false, start_date, end_date: start_date, status: String::new(), editor_open: false,
         editor_tab: EditorTab::Departments, editor_departments: Vec::new(), editor_phones: Vec::new(),
         editor_status: String::new(),
     }.with_saved_settings() }
@@ -292,15 +312,31 @@ impl eframe::App for ReportApp {
                     Err(e) => format!("Не удалось сохранить настройки: {e:#}"),
                 };
             }
-            ui.horizontal(|ui| { ui.label("Период API"); ui.text_edit_singleline(&mut self.period); });
-            ui.label("Либо укажите обе даты ниже в формате YYYYMMDD:");
-            ui.horizontal(|ui| { ui.label("С"); ui.text_edit_singleline(&mut self.start); ui.label("По"); ui.text_edit_singleline(&mut self.end); });
+            ui.horizontal(|ui| {
+                ui.label("Период отчёта");
+                egui::ComboBox::from_id_salt("report_period")
+                    .selected_text(report_period_label(&self.period))
+                    .show_ui(ui, |ui| {
+                        for (value, label) in REPORT_PERIODS {
+                            ui.selectable_value(&mut self.period, value.to_owned(), label);
+                        }
+                    });
+            });
+            ui.checkbox(&mut self.custom_period, "Указать диапазон дат");
+            if self.custom_period {
+                ui.horizontal(|ui| {
+                    ui.label("С");
+                    ui.add(DatePickerButton::new(&mut self.start_date).id_salt("report_start_date").format("%d.%m.%Y"));
+                    ui.label("По");
+                    ui.add(DatePickerButton::new(&mut self.end_date).id_salt("report_end_date").format("%d.%m.%Y"));
+                });
+            }
             ui.add_space(8.0);
             if ui.button("Сформировать отчёт").clicked() {
                 let args = Args { invoice: self.invoice.clone().into(), departments: self.departments.clone().into(),
                     phones: self.phones.clone().into(), output: self.output.clone().into(), period: self.period.clone(),
-                    start: if self.start.trim().is_empty() { None } else { Some(self.start.trim().to_owned()) },
-                    end: if self.end.trim().is_empty() { None } else { Some(self.end.trim().to_owned()) } };
+                    start: self.custom_period.then(|| self.start_date.strftime("%Y%m%d").to_string()),
+                    end: self.custom_period.then(|| self.end_date.strftime("%Y%m%d").to_string()) };
                 self.status = match run_report(&args, self.api_url.trim(), self.api_key.trim()) {
                     Ok(()) => format!("Готово: {}", self.output), Err(e) => format!("Ошибка: {e:#}")
                 };
@@ -472,8 +508,9 @@ fn request_history(base: &str, key: &str, period: &str, start: Option<&str>, end
     let client = Client::builder().timeout(Duration::from_secs(60)).build()?;
     let mut request = client.get(url).header("X-API-KEY", key).query(&[("type", "out")]);
     if let (Some(s), Some(e)) = (start, end) {
-        NaiveDate::parse_from_str(s, "%Y%m%d").context("неверный --start")?;
-        NaiveDate::parse_from_str(e, "%Y%m%d").context("неверный --end")?;
+        let start_date = NaiveDate::parse_from_str(s, "%Y%m%d").context("неверный --start")?;
+        let end_date = NaiveDate::parse_from_str(e, "%Y%m%d").context("неверный --end")?;
+        ensure!(start_date <= end_date, "дата начала периода не может быть позже даты окончания");
         request = request.query(&[("start", format!("{s}T000000Z")), ("end", format!("{e}T235959Z"))]);
     } else { request = request.query(&[("period", period.to_owned())]); }
     let response = request.send()?.error_for_status().context("ошибка HTTP API истории")?;
