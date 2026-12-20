@@ -240,7 +240,7 @@ impl ReportApp {
             let configured = self.editor_departments.iter().map(|department| department.employees).sum::<u64>();
             ui.label(format!("Всего сотрудников в справочнике: {configured} · сейчас в API: {}", counts.employees));
             if configured != counts.employees {
-                ui.colored_label(egui::Color32::DARK_YELLOW, "Количество отличается; это предупреждение не блокирует сохранение.");
+                ui.colored_label(egui::Color32::YELLOW, "Количество отличается; это предупреждение не блокирует сохранение.");
             }
         }
         ui.horizontal(|ui| {
@@ -274,7 +274,7 @@ impl ReportApp {
             let configured = self.editor_phones.len() as u64;
             ui.label(format!("Номеров в справочнике: {configured} · сейчас в API: {}", counts.phone_numbers));
             if configured != counts.phone_numbers {
-                ui.colored_label(egui::Color32::DARK_YELLOW, "Количество отличается; это предупреждение не блокирует сохранение.");
+                ui.colored_label(egui::Color32::YELLOW, "Количество отличается; это предупреждение не блокирует сохранение.");
             }
         }
         ui.horizontal(|ui| {
@@ -285,7 +285,7 @@ impl ReportApp {
             if ui.button("Сохранить телефоны").clicked() { self.save_editor_phones(); }
         });
         if self.editor_departments.is_empty() {
-            ui.colored_label(egui::Color32::DARK_RED, "Сначала добавьте и сохраните подразделения.");
+            ui.colored_label(egui::Color32::RED, "Сначала добавьте и сохраните подразделения.");
         }
         ui.separator();
         let departments = &self.editor_departments;
