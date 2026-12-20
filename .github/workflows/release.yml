@@ -6,35 +6,38 @@ on:
 
 permissions:
   contents: write
-  issues: write
-  pull-requests: write
+
+concurrency:
+  group: release-master
+  cancel-in-progress: false
 
 jobs:
-  release-please:
-    runs-on: ubuntu-latest
-    outputs:
-      release_created: ${{ steps.release.outputs.release_created }}
-      tag_name: ${{ steps.release.outputs.tag_name }}
-    steps:
-      - id: release
-        uses: googleapis/release-please-action@v4
-        with:
-          release-type: rust
-          target-branch: master
-
-  build-release:
-    needs: release-please
-    if: needs.release-please.outputs.release_created == 'true'
+  release:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.release-please.outputs.tag_name }}
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release
-      - uses: softprops/action-gh-release@v2
+      - name: Calculate version and create tag
+        id: tag_version
+        uses: mathieudutour/github-tag-action@v7
         with:
-          tag_name: ${{ needs.release-please.outputs.tag_name }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          release_branches: master
+          default_bump: false
+          initial_version: 0.0.0
+          create_annotated_tag: true
+      - name: Build Windows executable
+        if: steps.tag_version.outputs.new_tag != ''
+        run: cargo build --release
+      - name: Publish GitHub release
+        if: steps.tag_version.outputs.new_tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag_version.outputs.new_tag }}
+          name: Release ${{ steps.tag_version.outputs.new_tag }}
+          body: ${{ steps.tag_version.outputs.changelog }}
           files: target/release/domru-monthly-report.exe
           fail_on_unmatched_files: true
