@@ -47,4 +47,4 @@ DOMRU_API_URL='https://ваша-атс.domru.biz' DOMRU_API_KEY='ваш-ключ
 
 ## GitHub Actions
 
-Workflow `.github/workflows/ci.yml` устанавливает системные библиотеки GUI и собирает приложение в release-режиме на Ubuntu при push и pull request.
+Workflow `.github/workflows/ci.yml` использует Cargo cache, запускает unit-тесты и собирает `.exe` на Windows при push и pull request. Готовый бинарник публикуется как Actions artifact.

@@ -1,4 +1,4 @@
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use chrono::NaiveDate;
 use clap::Parser;
 use regex::Regex;
@@ -126,8 +126,7 @@ impl ReportApp {
 }
 
 impl eframe::App for ReportApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        egui::CentralPanel::default().show(ctx, |ui| {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
             ui.heading("Отчёт по телефонии Дом.ру");
             ui.label("PDF-счёт, список подразделений и номера → подразделения");
             ui.add_space(12.0);
@@ -166,7 +165,6 @@ impl eframe::App for ReportApp {
                 };
             }
             if !self.status.is_empty() { ui.separator(); ui.label(&self.status); }
-        });
     }
 }
 
@@ -223,7 +221,7 @@ fn protect_key(key: &str) -> Result<String> {
 }
 
 #[cfg(not(windows))]
-fn protect_key(_key: &str) -> Result<String> { bail!("защита API-ключа через DPAPI доступна в Windows") }
+fn protect_key(_key: &str) -> Result<String> { Err(anyhow!("защита API-ключа через DPAPI доступна в Windows")) }
 
 #[cfg(windows)]
 fn unprotect_key(protected: &str) -> Result<String> {
@@ -239,7 +237,7 @@ fn unprotect_key(protected: &str) -> Result<String> {
 }
 
 #[cfg(not(windows))]
-fn unprotect_key(_protected: &str) -> Result<String> { bail!("расшифровка DPAPI доступна в Windows") }
+fn unprotect_key(_protected: &str) -> Result<String> { Err(anyhow!("расшифровка DPAPI доступна в Windows")) }
 
 fn bytes_to_hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
 
@@ -258,6 +256,10 @@ fn read_csv<T: for<'de> Deserialize<'de>>(path: &PathBuf) -> Result<Vec<T>> {
 
 fn read_invoice(path: &PathBuf) -> Result<InvoiceCosts> {
     let text = pdf_extract::extract_text(path).with_context(|| format!("не удалось извлечь текст из {}", path.display()))?;
+    parse_invoice_text(&text)
+}
+
+fn parse_invoice_text(text: &str) -> Result<InvoiceCosts> {
     let amount_re = Regex::new(r"(?P<n>[0-9][0-9\s\u{00a0}]*[,\.][0-9]{2})\s*(?:руб\.?|₽)?")?;
     let mut result = InvoiceCosts::default();
     for line in text.lines() {
@@ -455,4 +457,57 @@ fn write_report(path: &PathBuf, depts: &[Department], invoice: &InvoiceCosts, co
     for col in 1..=3 { check.set_column_width(col, 18)?; }
     workbook.save(path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allocation_preserves_total_cents_and_weights() {
+        let shares = allocate(10_001, &[1, 2], 3);
+        assert_eq!(shares, vec![3_334, 6_667]);
+        assert_eq!(shares.iter().sum::<i64>(), 10_001);
+    }
+
+    #[test]
+    fn invoice_rows_are_selected_and_summed_by_category() {
+        let invoice = parse_invoice_text(concat!(
+            "Дополнительная группа пользователей 900,00\n",
+            "Дополнительные внутренние номера 1 200,50\n",
+            "ОАТС Про 4 500,00\n",
+            "Минуты исходящих соединений 2 300,25\n",
+            "Интернет 999,00\n",
+        )).unwrap();
+        assert_eq!(invoice.departments, 90_000);
+        assert_eq!(invoice.employees, 120_050);
+        assert_eq!(invoice.subscription, 450_000);
+        assert_eq!(invoice.calls, 230_025);
+        assert_eq!(invoice.matched.len(), 4);
+    }
+
+    #[test]
+    fn call_costs_are_fully_allocated_including_unknown_phones() {
+        let depts = vec![
+            Department { id: 1, name: "A".into(), employees: 1, departments: 1 },
+            Department { id: 2, name: "B".into(), employees: 1, departments: 1 },
+        ];
+        let phones = vec![Phone { number: "70000000001".into(), department_id: 1, description: String::new() }];
+        let invoice = InvoiceCosts { calls: 1_000, ..InvoiceCosts::default() };
+        let history = vec![("70000000001".into(), 30), ("70000000002".into(), 10)];
+        let report = calculate(&depts, &phones, &invoice, &history).unwrap();
+        assert_eq!(report.get(&1).unwrap().calls, 750);
+        assert_eq!(report.get(&0).unwrap().calls, 250);
+        assert_eq!(report.values().map(|c| c.calls).sum::<i64>(), 1_000);
+    }
+
+    #[test]
+    fn api_history_accepts_nested_success_records_and_hhmmss() {
+        let value = serde_json::json!({"status":"success","items":[
+            {"diversion":"+7 (000) 000-00-01","duration":"00:01:05","status":"success"}
+        ]});
+        let mut rows = Vec::new();
+        collect_history(&value, &mut rows).unwrap();
+        assert_eq!(rows, vec![("70000000001".into(), 65)]);
+    }
 }
