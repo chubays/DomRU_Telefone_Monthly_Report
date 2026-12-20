@@ -86,7 +86,7 @@ fn run_report(args: &Args, api_url: &str, api_key: &str) -> Result<()> {
     ensure!(!phones.is_empty(), "справочник номеров пуст");
     let history = request_history(&api_url, &api_key, &args.period, args.start.as_deref(), args.end.as_deref())?;
     let report = calculate(&departments, &phones, &invoice, &history)?;
-    write_report(&args.output, &departments, &report)?;
+    write_report(&args.output, &departments, &invoice, &report)?;
     eprintln!("Отчёт сохранён: {}", args.output.display());
     eprintln!("Строки счёта, отнесённые к расходам: {}", invoice.matched.len());
     Ok(())
@@ -385,14 +385,17 @@ fn allocate(total: i64, weights: &[u64], weight_sum: u64) -> Vec<i64> {
     shares
 }
 
-fn write_report(path: &PathBuf, depts: &[Department], costs: &BTreeMap<u64, Costs>) -> Result<()> {
+fn write_report(path: &PathBuf, depts: &[Department], invoice: &InvoiceCosts, costs: &BTreeMap<u64, Costs>) -> Result<()> {
     let mut workbook = Workbook::new();
     let worksheet = workbook.add_worksheet();
     worksheet.set_name("Расходы по отделам")?;
     let headers = ["Подразделение", "Сотрудники, ₽", "Отделы, ₽", "Абонентка, ₽", "Звонки, ₽", "Номера, ₽", "Всего, ₽"];
     for (col, value) in headers.iter().enumerate() { worksheet.write_string(0, col as u16, *value)?; }
+    let mut totals = Costs::default();
     for (index, d) in depts.iter().enumerate() {
         let c = costs.get(&d.id).cloned().unwrap_or_default();
+        totals.employees += c.employees; totals.departments += c.departments;
+        totals.subscription += c.subscription; totals.calls += c.calls; totals.numbers += c.numbers;
         let row = index as u32 + 1;
         worksheet.write_string(row, 0, &d.name)?;
         for (col, cents) in [c.employees, c.departments, c.subscription, c.calls, c.numbers,
@@ -406,10 +409,50 @@ fn write_report(path: &PathBuf, depts: &[Department], costs: &BTreeMap<u64, Cost
             worksheet.write_string(row, 0, "НЕ СОПОСТАВЛЕНО")?;
             worksheet.write_number(row, 4, c.calls as f64 / 100.0)?;
             worksheet.write_number(row, 6, c.calls as f64 / 100.0)?;
+            totals.calls += c.calls;
         }
     }
-    worksheet.set_column_width(0, 30)?;
+    let total_row = depts.len() as u32 + 2;
+    worksheet.write_string(total_row, 0, "ИТОГО")?;
+    for (col, cents) in [totals.employees, totals.departments, totals.subscription, totals.calls, totals.numbers,
+        totals.employees+totals.departments+totals.subscription+totals.calls+totals.numbers].iter().enumerate() {
+        worksheet.write_number(total_row, col as u16 + 1, *cents as f64 / 100.0)?;
+    }
+    worksheet.set_column_width(0, 32)?;
     for col in 1..=6 { worksheet.set_column_width(col, 16)?; }
+
+    let check = workbook.add_worksheet();
+    check.set_name("Сверка со счётом")?;
+    for (col, value) in ["Статья", "По счёту, ₽", "В отчёте, ₽", "Разница, ₽"].iter().enumerate() {
+        check.write_string(0, col as u16, *value)?;
+    }
+    let rows = [
+        ("Внутренние номера", invoice.employees, totals.employees),
+        ("Группы пользователей / отделы", invoice.departments, totals.departments),
+        ("Абонентские услуги", invoice.subscription, totals.subscription),
+        ("Минуты / соединения", invoice.calls, totals.calls),
+    ];
+    let mut invoice_total = 0i64;
+    let mut allocated_total = 0i64;
+    for (i, (name, billed, allocated)) in rows.iter().enumerate() {
+        let row = i as u32 + 1;
+        check.write_string(row, 0, *name)?;
+        check.write_number(row, 1, *billed as f64 / 100.0)?;
+        check.write_number(row, 2, *allocated as f64 / 100.0)?;
+        check.write_number(row, 3, (*billed-*allocated) as f64 / 100.0)?;
+        invoice_total += *billed; allocated_total += *allocated;
+    }
+    let row = rows.len() as u32 + 1;
+    check.write_string(row, 0, "ИТОГО по строкам счёта")?;
+    check.write_number(row, 1, invoice_total as f64 / 100.0)?;
+    check.write_number(row, 2, allocated_total as f64 / 100.0)?;
+    check.write_number(row, 3, (invoice_total-allocated_total) as f64 / 100.0)?;
+    check.write_string(row + 1, 0, "Номера по тарифу 160 ₽/номер")?;
+    check.write_number(row + 1, 2, totals.numbers as f64 / 100.0)?;
+    check.write_string(row + 2, 0, "Общий расход отчёта, включая номера")?;
+    check.write_number(row + 2, 2, (allocated_total+totals.numbers) as f64 / 100.0)?;
+    check.set_column_width(0, 42)?;
+    for col in 1..=3 { check.set_column_width(col, 18)?; }
     workbook.save(path)?;
     Ok(())
 }
