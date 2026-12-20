@@ -5,9 +5,9 @@ use clap::Parser;
 use regex::Regex;
 use rand::{rngs::OsRng, RngCore};
 use reqwest::blocking::Client;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::BTreeMap, fs, path::PathBuf, time::Duration};
+use std::{collections::{BTreeMap, BTreeSet}, fs, path::PathBuf, time::Duration};
 use rust_xlsxwriter::Workbook;
 
 #[derive(Parser)]
@@ -36,10 +36,10 @@ struct Args {
     end: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 struct Department { id: u64, name: String, employees: u64, departments: u64 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 struct Phone {
     number: String,
     #[serde(alias = "division_id")]
@@ -105,13 +105,23 @@ struct ReportApp {
     start: String,
     end: String,
     status: String,
+    editor_open: bool,
+    editor_tab: EditorTab,
+    editor_departments: Vec<Department>,
+    editor_phones: Vec<Phone>,
+    editor_status: String,
 }
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum EditorTab { #[default] Departments, Phones }
 
 impl Default for ReportApp {
     fn default() -> Self { Self {
         invoice: String::new(), departments: "configs/departments.csv".into(), phones: "configs/phones.csv".into(),
         output: "report.xlsx".into(), api_url: String::new(), api_key: String::new(), period: "last_month".into(),
-        start: String::new(), end: String::new(), status: String::new(),
+        start: String::new(), end: String::new(), status: String::new(), editor_open: false,
+        editor_tab: EditorTab::Departments, editor_departments: Vec::new(), editor_phones: Vec::new(),
+        editor_status: String::new(),
     }.with_saved_settings() }
 }
 
@@ -124,6 +134,134 @@ impl ReportApp {
         if let Ok(url) = std::env::var("DOMRU_API_URL") { self.api_url = url; }
         if let Ok(key) = std::env::var("DOMRU_API_KEY") { self.api_key = key; }
         self
+    }
+
+    fn open_reference_editor(&mut self) {
+        self.editor_status.clear();
+        self.editor_departments = match read_csv::<Department>(&PathBuf::from(&self.departments)) {
+            Ok(rows) => rows,
+            Err(error) => {
+                self.editor_status = format!("Не удалось загрузить подразделения: {error:#}");
+                Vec::new()
+            }
+        };
+        self.editor_phones = match read_csv::<Phone>(&PathBuf::from(&self.phones)) {
+            Ok(rows) => rows,
+            Err(error) => {
+                if self.editor_status.is_empty() {
+                    self.editor_status = format!("Не удалось загрузить телефоны: {error:#}");
+                }
+                Vec::new()
+            }
+        };
+        self.editor_tab = EditorTab::Departments;
+        self.editor_open = true;
+    }
+
+    fn save_editor_departments(&mut self) {
+        self.editor_status = match validate_departments(&self.editor_departments)
+            .and_then(|()| write_csv(&PathBuf::from(&self.departments), &self.editor_departments)) {
+            Ok(()) => format!("Подразделения сохранены: {}", self.departments),
+            Err(error) => format!("Не удалось сохранить подразделения: {error:#}"),
+        };
+    }
+
+    fn save_editor_phones(&mut self) {
+        self.editor_status = match validate_phones(&self.editor_departments, &self.editor_phones)
+            .and_then(|()| write_csv(&PathBuf::from(&self.phones), &self.editor_phones)) {
+            Ok(()) => format!("Телефоны сохранены: {}", self.phones),
+            Err(error) => format!("Не удалось сохранить телефоны: {error:#}"),
+        };
+    }
+
+    fn show_reference_editor(&mut self, ctx: &egui::Context) {
+        let mut open = self.editor_open;
+        egui::Window::new("Справочники")
+            .open(&mut open)
+            .default_width(820.0)
+            .default_height(520.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.editor_tab, EditorTab::Departments, "Подразделения");
+                    ui.selectable_value(&mut self.editor_tab, EditorTab::Phones, "Телефоны");
+                });
+                ui.separator();
+                match self.editor_tab {
+                    EditorTab::Departments => self.show_departments_editor(ui),
+                    EditorTab::Phones => self.show_phones_editor(ui),
+                }
+                if !self.editor_status.is_empty() {
+                    ui.separator();
+                    ui.label(&self.editor_status);
+                }
+            });
+        self.editor_open = open;
+    }
+
+    fn show_departments_editor(&mut self, ui: &mut egui::Ui) {
+        ui.label(format!("CSV: {}", self.departments));
+        ui.horizontal(|ui| {
+            if ui.button("Добавить подразделение").clicked() {
+                let id = self.editor_departments.iter().map(|d| d.id).max().unwrap_or(0).saturating_add(1);
+                self.editor_departments.push(Department { id, name: String::new(), employees: 0, departments: 0 });
+            }
+            if ui.button("Сохранить подразделения").clicked() { self.save_editor_departments(); }
+        });
+        ui.separator();
+        let mut remove = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::Grid::new("departments_editor_grid").striped(true).show(ui, |ui| {
+                ui.strong("ID"); ui.strong("Название"); ui.strong("Сотрудники"); ui.strong("Отделы"); ui.strong(""); ui.end_row();
+                for (index, department) in self.editor_departments.iter_mut().enumerate() {
+                    ui.add(egui::DragValue::new(&mut department.id));
+                    ui.add_sized([230.0, 24.0], egui::TextEdit::singleline(&mut department.name));
+                    ui.add(egui::DragValue::new(&mut department.employees));
+                    ui.add(egui::DragValue::new(&mut department.departments));
+                    if ui.button("Удалить").clicked() { remove = Some(index); }
+                    ui.end_row();
+                }
+            });
+        });
+        if let Some(index) = remove { self.editor_departments.remove(index); }
+    }
+
+    fn show_phones_editor(&mut self, ui: &mut egui::Ui) {
+        ui.label(format!("CSV: {}", self.phones));
+        ui.horizontal(|ui| {
+            if ui.button("Добавить телефон").clicked() {
+                let department_id = self.editor_departments.first().map(|d| d.id).unwrap_or(0);
+                self.editor_phones.push(Phone { number: String::new(), department_id, description: String::new() });
+            }
+            if ui.button("Сохранить телефоны").clicked() { self.save_editor_phones(); }
+        });
+        if self.editor_departments.is_empty() {
+            ui.colored_label(egui::Color32::DARK_RED, "Сначала добавьте и сохраните подразделения.");
+        }
+        ui.separator();
+        let departments = &self.editor_departments;
+        let phones = &mut self.editor_phones;
+        let mut remove = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::Grid::new("phones_editor_grid").striped(true).show(ui, |ui| {
+                ui.strong("Телефон"); ui.strong("Подразделение"); ui.strong("Описание"); ui.strong(""); ui.end_row();
+                for (index, phone) in phones.iter_mut().enumerate() {
+                    ui.add_sized([150.0, 24.0], egui::TextEdit::singleline(&mut phone.number));
+                    let selected = departments.iter().find(|d| d.id == phone.department_id)
+                        .map(|d| d.name.as_str()).unwrap_or("Выберите подразделение");
+                    egui::ComboBox::from_id_salt(("phone_department", index))
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            for department in departments {
+                                ui.selectable_value(&mut phone.department_id, department.id, &department.name);
+                            }
+                        });
+                    ui.add_sized([220.0, 24.0], egui::TextEdit::singleline(&mut phone.description));
+                    if ui.button("Удалить").clicked() { remove = Some(index); }
+                    ui.end_row();
+                }
+            });
+        });
+        if let Some(index) = remove { self.editor_phones.remove(index); }
     }
 }
 
@@ -141,6 +279,7 @@ impl eframe::App for ReportApp {
             ui.horizontal(|ui| { ui.label("Телефоны"); ui.text_edit_singleline(&mut self.phones); if ui.button("Выбрать…").clicked() {
                 if let Some(p) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).pick_file() { self.phones = p.display().to_string(); }
             }});
+            if ui.button("Редактировать справочники…").clicked() { self.open_reference_editor(); }
             ui.horizontal(|ui| { ui.label("Отчёт Excel"); ui.text_edit_singleline(&mut self.output); if ui.button("Сохранить как…").clicked() {
                 if let Some(p) = rfd::FileDialog::new().add_filter("Excel", &["xlsx"]).save_file() { self.output = p.display().to_string(); }
             }});
@@ -167,6 +306,7 @@ impl eframe::App for ReportApp {
                 };
             }
             if !self.status.is_empty() { ui.separator(); ui.label(&self.status); }
+            if self.editor_open { self.show_reference_editor(ui.ctx()); }
     }
 }
 
@@ -234,6 +374,42 @@ fn read_csv<T: for<'de> Deserialize<'de>>(path: &PathBuf) -> Result<Vec<T>> {
         .or_else(|_| csv::ReaderBuilder::new().flexible(true).from_path(path))
         .with_context(|| format!("не удалось открыть CSV {}", path.display()))?;
     reader.deserialize().collect::<std::result::Result<Vec<_>, _>>().context("ошибка чтения CSV")
+}
+
+fn write_csv<T: Serialize>(path: &PathBuf, rows: &[T]) -> Result<()> {
+    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let mut writer = csv::WriterBuilder::new().delimiter(b';').from_path(path)
+        .with_context(|| format!("не удалось открыть CSV для записи {}", path.display()))?;
+    for row in rows { writer.serialize(row).context("ошибка записи строки CSV")?; }
+    writer.flush().with_context(|| format!("не удалось сохранить CSV {}", path.display()))?;
+    Ok(())
+}
+
+fn validate_departments(departments: &[Department]) -> Result<()> {
+    ensure!(!departments.is_empty(), "добавьте хотя бы одно подразделение");
+    let mut ids = BTreeSet::new();
+    for department in departments {
+        ensure!(department.id != 0, "ID подразделения должен быть больше нуля");
+        ensure!(!department.name.trim().is_empty(), "укажите название для подразделения с ID {}", department.id);
+        ensure!(ids.insert(department.id), "ID подразделения {} повторяется", department.id);
+    }
+    Ok(())
+}
+
+fn validate_phones(departments: &[Department], phones: &[Phone]) -> Result<()> {
+    validate_departments(departments)?;
+    ensure!(!phones.is_empty(), "добавьте хотя бы один телефон");
+    let department_ids: BTreeSet<u64> = departments.iter().map(|department| department.id).collect();
+    let mut numbers = BTreeSet::new();
+    for phone in phones {
+        let number = normalize_phone(&phone.number);
+        ensure!(!number.is_empty(), "укажите номер телефона");
+        ensure!(numbers.insert(number.clone()), "номер {number} указан больше одного раза");
+        ensure!(department_ids.contains(&phone.department_id), "номер {} указывает на неизвестное подразделение {}", phone.number, phone.department_id);
+    }
+    Ok(())
 }
 
 fn read_invoice(path: &PathBuf) -> Result<InvoiceCosts> {
@@ -526,5 +702,13 @@ mod tests {
         let mut rows = Vec::new();
         collect_history(&value, &mut rows).unwrap();
         assert_eq!(rows, vec![("70000000001".into(), 65)]);
+    }
+
+    #[test]
+    fn reference_editor_rejects_duplicate_department_ids_and_bad_phone_mappings() {
+        let department = Department { id: 1, name: "A".into(), employees: 1, departments: 1 };
+        assert!(validate_departments(&[department.clone(), department.clone()]).is_err());
+        let phone = Phone { number: "70000000001".into(), department_id: 2, description: String::new() };
+        assert!(validate_phones(&[department], &[phone]).is_err());
     }
 }
