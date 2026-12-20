@@ -49,4 +49,4 @@ DOMRU_API_URL='https://ваша-атс.domru.biz' DOMRU_API_KEY='ваш-ключ
 
 Workflow `.github/workflows/ci.yml` использует Cargo cache, запускает unit-тесты, проверяет зависимости через `cargo audit` и собирает `.exe` на Windows при push и pull request. Готовый бинарник публикуется как Actions artifact.
 
-Workflow `.github/workflows/release.yml` использует Release Please. Коммиты оформляйте по Conventional Commits (`fix: ...` для исправлений, `feat: ...` для возможностей). Бот подготовит PR с версией и журналом изменений; после его слияния создаст GitHub Release и приложит Windows `.exe`.
+Workflow `.github/workflows/release.yml` запускается только при push в `master` и использует Release Please. Коммиты оформляйте по Conventional Commits (`fix: ...` для исправлений, `feat: ...` для возможностей). После релизного коммита бот подготовит PR с версией и журналом изменений; слияние этого PR создаст GitHub Release и приложит Windows `.exe`.
