@@ -134,7 +134,7 @@ enum EditorTab { #[default] Departments, Phones }
 impl Default for ReportApp {
     fn default() -> Self {
         let today = Local::now().date_naive();
-        let start_date = CalendarDate::new(today.year(), today.month() as i8, today.day() as i8)
+        let start_date = CalendarDate::new(today.year() as i16, today.month() as i8, today.day() as i8)
             .expect("системная дата должна быть корректной");
         Self {
         invoice: String::new(), departments: "configs/departments.csv".into(), phones: "configs/phones.csv".into(),
