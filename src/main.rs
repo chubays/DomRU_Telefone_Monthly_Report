@@ -1,11 +1,9 @@
 use aes_gcm::{aead::{Aead, KeyInit}, Aes256Gcm, Nonce};
 use anyhow::{anyhow, ensure, Context, Result};
-use chrono::{Datelike, Local, NaiveDate};
 use clap::Parser;
 use egui_extras::DatePickerButton;
 use jiff::civil::Date as CalendarDate;
 use regex::Regex;
-use rand::{rngs::OsRng, RngCore};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -126,22 +124,25 @@ struct ReportApp {
     editor_departments: Vec<Department>,
     editor_phones: Vec<Phone>,
     editor_status: String,
+    api_reference_counts: Option<ApiReferenceCounts>,
+    api_reference_status: Option<String>,
 }
+
+#[derive(Clone, Copy)]
+struct ApiReferenceCounts { employees: u64, phone_numbers: u64 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum EditorTab { #[default] Departments, Phones }
 
 impl Default for ReportApp {
     fn default() -> Self {
-        let today = Local::now().date_naive();
-        let start_date = CalendarDate::new(today.year() as i16, today.month() as i8, today.day() as i8)
-            .expect("системная дата должна быть корректной");
+        let today = jiff::Zoned::now().date();
         Self {
         invoice: String::new(), departments: "configs/departments.csv".into(), phones: "configs/phones.csv".into(),
         output: "report.xlsx".into(), api_url: String::new(), api_key: String::new(), period: "last_month".into(),
-        custom_period: false, start_date, end_date: start_date, status: String::new(), editor_open: false,
+        custom_period: false, start_date: today, end_date: today, status: String::new(), editor_open: false,
         editor_tab: EditorTab::Departments, editor_departments: Vec::new(), editor_phones: Vec::new(),
-        editor_status: String::new(),
+        editor_status: String::new(), api_reference_counts: None, api_reference_status: None,
     }.with_saved_settings() }
 }
 
@@ -158,6 +159,8 @@ impl ReportApp {
 
     fn open_reference_editor(&mut self) {
         self.editor_status.clear();
+        self.api_reference_counts = None;
+        self.api_reference_status = None;
         self.editor_departments = match read_csv::<Department>(&PathBuf::from(&self.departments)) {
             Ok(rows) => rows,
             Err(error) => {
@@ -176,6 +179,15 @@ impl ReportApp {
         };
         self.editor_tab = EditorTab::Departments;
         self.editor_open = true;
+    }
+
+    fn check_api_reference_counts(&mut self) {
+        self.api_reference_counts = None;
+        self.api_reference_status = None;
+        match fetch_api_reference_counts(&self.api_url, &self.api_key) {
+            Ok(counts) => self.api_reference_counts = Some(counts),
+            Err(_) => self.api_reference_status = Some("API недоступен; справочная сверка не выполнена.".into()),
+        }
     }
 
     fn save_editor_departments(&mut self) {
@@ -201,6 +213,10 @@ impl ReportApp {
             .default_width(820.0)
             .default_height(520.0)
             .show(ctx, |ui| {
+                if ui.button("Сверить количества с API").clicked() { self.check_api_reference_counts(); }
+                if let Some(message) = &self.api_reference_status {
+                    ui.label(message);
+                }
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.editor_tab, EditorTab::Departments, "Подразделения");
                     ui.selectable_value(&mut self.editor_tab, EditorTab::Phones, "Телефоны");
@@ -220,6 +236,13 @@ impl ReportApp {
 
     fn show_departments_editor(&mut self, ui: &mut egui::Ui) {
         ui.label(format!("CSV: {}", self.departments));
+        if let Some(counts) = self.api_reference_counts {
+            let configured = self.editor_departments.iter().map(|department| department.employees).sum::<u64>();
+            ui.label(format!("Всего сотрудников в справочнике: {configured} · сейчас в API: {}", counts.employees));
+            if configured != counts.employees {
+                ui.colored_label(egui::Color32::DARK_YELLOW, "Количество отличается; это предупреждение не блокирует сохранение.");
+            }
+        }
         ui.horizontal(|ui| {
             if ui.button("Добавить подразделение").clicked() {
                 let id = self.editor_departments.iter().map(|d| d.id).max().unwrap_or(0).saturating_add(1);
@@ -247,6 +270,13 @@ impl ReportApp {
 
     fn show_phones_editor(&mut self, ui: &mut egui::Ui) {
         ui.label(format!("CSV: {}", self.phones));
+        if let Some(counts) = self.api_reference_counts {
+            let configured = self.editor_phones.len() as u64;
+            ui.label(format!("Номеров в справочнике: {configured} · сейчас в API: {}", counts.phone_numbers));
+            if configured != counts.phone_numbers {
+                ui.colored_label(egui::Color32::DARK_YELLOW, "Количество отличается; это предупреждение не блокирует сохранение.");
+            }
+        }
         ui.horizontal(|ui| {
             if ui.button("Добавить телефон").clicked() {
                 let department_id = self.editor_departments.first().map(|d| d.id).unwrap_or(0);
@@ -377,7 +407,7 @@ const CONFIG_CIPHER_KEY: &[u8; 32] = b"DomRuMonthlyReportConfigKey2026!";
 fn protect_key(key: &str) -> Result<String> {
     let cipher = Aes256Gcm::new_from_slice(CONFIG_CIPHER_KEY).context("неверный ключ шифрования приложения")?;
     let mut nonce_bytes = [0u8; 12];
-    OsRng.fill_bytes(&mut nonce_bytes);
+    getrandom::fill(&mut nonce_bytes).context("не удалось получить случайные данные для ключа")?;
     let ciphertext = cipher.encrypt(Nonce::from_slice(&nonce_bytes), key.as_bytes())
         .map_err(|_| anyhow!("не удалось зашифровать API-ключ"))?;
     let mut stored = nonce_bytes.to_vec();
@@ -502,14 +532,36 @@ fn parse_money(value: &str) -> Result<i64> {
     Ok((amount * 100.0).round() as i64)
 }
 
+fn fetch_api_reference_counts(base: &str, key: &str) -> Result<ApiReferenceCounts> {
+    ensure!(!base.trim().is_empty(), "укажите URL АТС");
+    ensure!(!key.is_empty(), "укажите API-ключ");
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(8))
+        .build()?;
+    let employees = request_api_collection_count(&client, base, key, "users")?;
+    let phone_numbers = request_api_collection_count(&client, base, key, "telnums")?;
+    Ok(ApiReferenceCounts { employees, phone_numbers })
+}
+
+fn request_api_collection_count(client: &Client, base: &str, key: &str, collection: &str) -> Result<u64> {
+    let url = format!("{}/crmapi/v1/{collection}", base.trim_end_matches('/'));
+    let body: Value = client.get(url).header("X-API-KEY", key)
+        .send()?.error_for_status()?.json().context("ответ API не является JSON")?;
+    let count = body.get("info").and_then(|info| info.get("total")).and_then(Value::as_u64)
+        .or_else(|| body.get("items").and_then(Value::as_array).map(|items| items.len() as u64))
+        .or_else(|| body.as_array().map(|items| items.len() as u64));
+    count.context("в ответе API отсутствует количество записей")
+}
+
 fn request_history(base: &str, key: &str, period: &str, start: Option<&str>, end: Option<&str>) -> Result<Vec<(String, u64)>> {
     ensure!(start.is_some() == end.is_some(), "для произвольного периода нужны обе даты --start и --end");
     let url = format!("{}/crmapi/v1/history/json", base.trim_end_matches('/'));
     let client = Client::builder().timeout(Duration::from_secs(60)).build()?;
     let mut request = client.get(url).header("X-API-KEY", key).query(&[("type", "out")]);
     if let (Some(s), Some(e)) = (start, end) {
-        let start_date = NaiveDate::parse_from_str(s, "%Y%m%d").context("неверный --start")?;
-        let end_date = NaiveDate::parse_from_str(e, "%Y%m%d").context("неверный --end")?;
+        let start_date = CalendarDate::strptime("%Y%m%d", s).context("неверный --start")?;
+        let end_date = CalendarDate::strptime("%Y%m%d", e).context("неверный --end")?;
         ensure!(start_date <= end_date, "дата начала периода не может быть позже даты окончания");
         request = request.query(&[("start", format!("{s}T000000Z")), ("end", format!("{e}T235959Z"))]);
     } else { request = request.query(&[("period", period.to_owned())]); }
