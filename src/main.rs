@@ -1,13 +1,15 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+use chrono::Datelike;
 use aes_gcm::{aead::{Aead, KeyInit}, Aes256Gcm, Nonce};
 use anyhow::{anyhow, ensure, Context, Result};
-use chrono::NaiveDate;
 use clap::Parser;
+use egui_extras::DatePickerButton;
+use jiff::civil::Date as CalendarDate;
 use regex::Regex;
-use rand::{rngs::OsRng, RngCore};
 use reqwest::blocking::Client;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::BTreeMap, fs, path::PathBuf, time::Duration};
+use std::{collections::{BTreeMap, BTreeSet}, fs, path::PathBuf, time::Duration};
 use rust_xlsxwriter::Workbook;
 
 #[derive(Parser)]
@@ -25,7 +27,7 @@ struct Args {
     /// Output Excel report
     #[arg(long, default_value = "report.xlsx")]
     output: PathBuf,
-    /// API period parameter (used unless explicit dates are provided)
+    /// Report period: today, yesterday, this_week, last_week, this_month, or last_month
     #[arg(long, default_value = "last_month")]
     period: String,
     /// Start date as YYYYMMDD
@@ -36,10 +38,10 @@ struct Args {
     end: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 struct Department { id: u64, name: String, employees: u64, departments: u64 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 struct Phone {
     number: String,
     #[serde(alias = "division_id")]
@@ -61,6 +63,19 @@ struct AppSettings {
 }
 
 const SETTINGS_PATH: &str = "configs/domru.json";
+const REPORT_PERIODS: [(&str, &str); 6] = [
+    ("today", "Сегодня"),
+    ("yesterday", "Вчера"),
+    ("this_week", "Текущая неделя"),
+    ("last_week", "Прошлая неделя"),
+    ("this_month", "Текущий месяц"),
+    ("last_month", "Прошлый месяц"),
+];
+
+fn report_period_label(value: &str) -> &str {
+    REPORT_PERIODS.iter().find(|(period, _)| *period == value)
+        .map(|(_, label)| *label).unwrap_or(value)
+}
 
 fn main() {
     if std::env::args_os().len() > 1 {
@@ -102,16 +117,35 @@ struct ReportApp {
     api_url: String,
     api_key: String,
     period: String,
-    start: String,
-    end: String,
+    custom_period: bool,
+    start_date: CalendarDate,
+    end_date: CalendarDate,
     status: String,
+    editor_open: bool,
+    editor_tab: EditorTab,
+    editor_departments: Vec<Department>,
+    editor_phones: Vec<Phone>,
+    editor_status: String,
+    api_reference_counts: Option<ApiReferenceCounts>,
+    api_reference_status: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+struct ApiReferenceCounts { employees: u64, phone_numbers: u64 }
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum EditorTab { #[default] Departments, Phones }
+
 impl Default for ReportApp {
-    fn default() -> Self { Self {
+    fn default() -> Self {
+        let now = chrono::Local::now().date_naive();
+        let today = CalendarDate::new(now.year() as i16, now.month() as i8, now.day() as i8).expect("системная дата должна быть корректной");
+        Self {
         invoice: String::new(), departments: "configs/departments.csv".into(), phones: "configs/phones.csv".into(),
         output: "report.xlsx".into(), api_url: String::new(), api_key: String::new(), period: "last_month".into(),
-        start: String::new(), end: String::new(), status: String::new(),
+        custom_period: false, start_date: today, end_date: today, status: String::new(), editor_open: false,
+        editor_tab: EditorTab::Departments, editor_departments: Vec::new(), editor_phones: Vec::new(),
+        editor_status: String::new(), api_reference_counts: None, api_reference_status: None,
     }.with_saved_settings() }
 }
 
@@ -124,6 +158,163 @@ impl ReportApp {
         if let Ok(url) = std::env::var("DOMRU_API_URL") { self.api_url = url; }
         if let Ok(key) = std::env::var("DOMRU_API_KEY") { self.api_key = key; }
         self
+    }
+
+    fn open_reference_editor(&mut self) {
+        self.editor_status.clear();
+        self.api_reference_counts = None;
+        self.api_reference_status = None;
+        self.editor_departments = match read_csv::<Department>(&PathBuf::from(&self.departments)) {
+            Ok(rows) => rows,
+            Err(error) => {
+                self.editor_status = format!("Не удалось загрузить подразделения: {error:#}");
+                Vec::new()
+            }
+        };
+        self.editor_phones = match read_csv::<Phone>(&PathBuf::from(&self.phones)) {
+            Ok(rows) => rows,
+            Err(error) => {
+                if self.editor_status.is_empty() {
+                    self.editor_status = format!("Не удалось загрузить телефоны: {error:#}");
+                }
+                Vec::new()
+            }
+        };
+        self.editor_tab = EditorTab::Departments;
+        self.editor_open = true;
+    }
+
+    fn check_api_reference_counts(&mut self) {
+        self.api_reference_counts = None;
+        self.api_reference_status = None;
+        match fetch_api_reference_counts(&self.api_url, &self.api_key) {
+            Ok(counts) => self.api_reference_counts = Some(counts),
+            Err(_) => self.api_reference_status = Some("API недоступен; справочная сверка не выполнена.".into()),
+        }
+    }
+
+    fn save_editor_departments(&mut self) {
+        self.editor_status = match validate_departments(&self.editor_departments)
+            .and_then(|()| write_csv(&PathBuf::from(&self.departments), &self.editor_departments)) {
+            Ok(()) => format!("Подразделения сохранены: {}", self.departments),
+            Err(error) => format!("Не удалось сохранить подразделения: {error:#}"),
+        };
+    }
+
+    fn save_editor_phones(&mut self) {
+        self.editor_status = match validate_phones(&self.editor_departments, &self.editor_phones)
+            .and_then(|()| write_csv(&PathBuf::from(&self.phones), &self.editor_phones)) {
+            Ok(()) => format!("Телефоны сохранены: {}", self.phones),
+            Err(error) => format!("Не удалось сохранить телефоны: {error:#}"),
+        };
+    }
+
+    fn show_reference_editor(&mut self, ctx: &egui::Context) {
+        let mut open = self.editor_open;
+        egui::Window::new("Справочники")
+            .open(&mut open)
+            .default_width(820.0)
+            .default_height(520.0)
+            .show(ctx, |ui| {
+                if ui.button("Сверить количества с API").clicked() { self.check_api_reference_counts(); }
+                if let Some(message) = &self.api_reference_status {
+                    ui.label(message);
+                }
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.editor_tab, EditorTab::Departments, "Подразделения");
+                    ui.selectable_value(&mut self.editor_tab, EditorTab::Phones, "Телефоны");
+                });
+                ui.separator();
+                match self.editor_tab {
+                    EditorTab::Departments => self.show_departments_editor(ui),
+                    EditorTab::Phones => self.show_phones_editor(ui),
+                }
+                if !self.editor_status.is_empty() {
+                    ui.separator();
+                    ui.label(&self.editor_status);
+                }
+            });
+        self.editor_open = open;
+    }
+
+    fn show_departments_editor(&mut self, ui: &mut egui::Ui) {
+        ui.label(format!("CSV: {}", self.departments));
+        if let Some(counts) = self.api_reference_counts {
+            let configured = self.editor_departments.iter().map(|department| department.employees).sum::<u64>();
+            ui.label(format!("Всего сотрудников в справочнике: {configured} · сейчас в API: {}", counts.employees));
+            if configured != counts.employees {
+                ui.colored_label(egui::Color32::YELLOW, "Количество отличается; это предупреждение не блокирует сохранение.");
+            }
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Добавить подразделение").clicked() {
+                let id = self.editor_departments.iter().map(|d| d.id).max().unwrap_or(0).saturating_add(1);
+                self.editor_departments.push(Department { id, name: String::new(), employees: 0, departments: 0 });
+            }
+            if ui.button("Сохранить подразделения").clicked() { self.save_editor_departments(); }
+        });
+        ui.separator();
+        let mut remove = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::Grid::new("departments_editor_grid").striped(true).show(ui, |ui| {
+                ui.strong("ID"); ui.strong("Название"); ui.strong("Сотрудники"); ui.strong("Отделы"); ui.strong(""); ui.end_row();
+                for (index, department) in self.editor_departments.iter_mut().enumerate() {
+                    ui.add(egui::DragValue::new(&mut department.id));
+                    ui.add_sized([230.0, 24.0], egui::TextEdit::singleline(&mut department.name));
+                    ui.add(egui::DragValue::new(&mut department.employees));
+                    ui.add(egui::DragValue::new(&mut department.departments));
+                    if ui.button("Удалить").clicked() { remove = Some(index); }
+                    ui.end_row();
+                }
+            });
+        });
+        if let Some(index) = remove { self.editor_departments.remove(index); }
+    }
+
+    fn show_phones_editor(&mut self, ui: &mut egui::Ui) {
+        ui.label(format!("CSV: {}", self.phones));
+        if let Some(counts) = self.api_reference_counts {
+            let configured = self.editor_phones.len() as u64;
+            ui.label(format!("Номеров в справочнике: {configured} · сейчас в API: {}", counts.phone_numbers));
+            if configured != counts.phone_numbers {
+                ui.colored_label(egui::Color32::YELLOW, "Количество отличается; это предупреждение не блокирует сохранение.");
+            }
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Добавить телефон").clicked() {
+                let department_id = self.editor_departments.first().map(|d| d.id).unwrap_or(0);
+                self.editor_phones.push(Phone { number: String::new(), department_id, description: String::new() });
+            }
+            if ui.button("Сохранить телефоны").clicked() { self.save_editor_phones(); }
+        });
+        if self.editor_departments.is_empty() {
+            ui.colored_label(egui::Color32::RED, "Сначала добавьте и сохраните подразделения.");
+        }
+        ui.separator();
+        let departments = &self.editor_departments;
+        let phones = &mut self.editor_phones;
+        let mut remove = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::Grid::new("phones_editor_grid").striped(true).show(ui, |ui| {
+                ui.strong("Телефон"); ui.strong("Подразделение"); ui.strong("Описание"); ui.strong(""); ui.end_row();
+                for (index, phone) in phones.iter_mut().enumerate() {
+                    ui.add_sized([150.0, 24.0], egui::TextEdit::singleline(&mut phone.number));
+                    let selected = departments.iter().find(|d| d.id == phone.department_id)
+                        .map(|d| d.name.as_str()).unwrap_or("Выберите подразделение");
+                    egui::ComboBox::from_id_salt(("phone_department", index))
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            for department in departments {
+                                ui.selectable_value(&mut phone.department_id, department.id, &department.name);
+                            }
+                        });
+                    ui.add_sized([220.0, 24.0], egui::TextEdit::singleline(&mut phone.description));
+                    if ui.button("Удалить").clicked() { remove = Some(index); }
+                    ui.end_row();
+                }
+            });
+        });
+        if let Some(index) = remove { self.editor_phones.remove(index); }
     }
 }
 
@@ -141,6 +332,7 @@ impl eframe::App for ReportApp {
             ui.horizontal(|ui| { ui.label("Телефоны"); ui.text_edit_singleline(&mut self.phones); if ui.button("Выбрать…").clicked() {
                 if let Some(p) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).pick_file() { self.phones = p.display().to_string(); }
             }});
+            if ui.button("Редактировать справочники…").clicked() { self.open_reference_editor(); }
             ui.horizontal(|ui| { ui.label("Отчёт Excel"); ui.text_edit_singleline(&mut self.output); if ui.button("Сохранить как…").clicked() {
                 if let Some(p) = rfd::FileDialog::new().add_filter("Excel", &["xlsx"]).save_file() { self.output = p.display().to_string(); }
             }});
@@ -153,20 +345,37 @@ impl eframe::App for ReportApp {
                     Err(e) => format!("Не удалось сохранить настройки: {e:#}"),
                 };
             }
-            ui.horizontal(|ui| { ui.label("Период API"); ui.text_edit_singleline(&mut self.period); });
-            ui.label("Либо укажите обе даты ниже в формате YYYYMMDD:");
-            ui.horizontal(|ui| { ui.label("С"); ui.text_edit_singleline(&mut self.start); ui.label("По"); ui.text_edit_singleline(&mut self.end); });
+            ui.horizontal(|ui| {
+                ui.label("Период отчёта");
+                egui::ComboBox::from_id_salt("report_period")
+                    .selected_text(report_period_label(&self.period))
+                    .show_ui(ui, |ui| {
+                        for (value, label) in REPORT_PERIODS {
+                            ui.selectable_value(&mut self.period, value.to_owned(), label);
+                        }
+                    });
+            });
+            ui.checkbox(&mut self.custom_period, "Указать диапазон дат");
+            if self.custom_period {
+                ui.horizontal(|ui| {
+                    ui.label("С");
+                    ui.add(DatePickerButton::new(&mut self.start_date).id_salt("report_start_date").format("%d.%m.%Y"));
+                    ui.label("По");
+                    ui.add(DatePickerButton::new(&mut self.end_date).id_salt("report_end_date").format("%d.%m.%Y"));
+                });
+            }
             ui.add_space(8.0);
             if ui.button("Сформировать отчёт").clicked() {
                 let args = Args { invoice: self.invoice.clone().into(), departments: self.departments.clone().into(),
                     phones: self.phones.clone().into(), output: self.output.clone().into(), period: self.period.clone(),
-                    start: if self.start.trim().is_empty() { None } else { Some(self.start.trim().to_owned()) },
-                    end: if self.end.trim().is_empty() { None } else { Some(self.end.trim().to_owned()) } };
+                    start: self.custom_period.then(|| self.start_date.strftime("%Y%m%d").to_string()),
+                    end: self.custom_period.then(|| self.end_date.strftime("%Y%m%d").to_string()) };
                 self.status = match run_report(&args, self.api_url.trim(), self.api_key.trim()) {
                     Ok(()) => format!("Готово: {}", self.output), Err(e) => format!("Ошибка: {e:#}")
                 };
             }
             if !self.status.is_empty() { ui.separator(); ui.label(&self.status); }
+            if self.editor_open { self.show_reference_editor(ui.ctx()); }
     }
 }
 
@@ -201,7 +410,7 @@ const CONFIG_CIPHER_KEY: &[u8; 32] = b"DomRuMonthlyReportConfigKey2026!";
 fn protect_key(key: &str) -> Result<String> {
     let cipher = Aes256Gcm::new_from_slice(CONFIG_CIPHER_KEY).context("неверный ключ шифрования приложения")?;
     let mut nonce_bytes = [0u8; 12];
-    OsRng.fill_bytes(&mut nonce_bytes);
+    getrandom::fill(&mut nonce_bytes).context("не удалось получить случайные данные для ключа")?;
     let ciphertext = cipher.encrypt(Nonce::from_slice(&nonce_bytes), key.as_bytes())
         .map_err(|_| anyhow!("не удалось зашифровать API-ключ"))?;
     let mut stored = nonce_bytes.to_vec();
@@ -234,6 +443,42 @@ fn read_csv<T: for<'de> Deserialize<'de>>(path: &PathBuf) -> Result<Vec<T>> {
         .or_else(|_| csv::ReaderBuilder::new().flexible(true).from_path(path))
         .with_context(|| format!("не удалось открыть CSV {}", path.display()))?;
     reader.deserialize().collect::<std::result::Result<Vec<_>, _>>().context("ошибка чтения CSV")
+}
+
+fn write_csv<T: Serialize>(path: &PathBuf, rows: &[T]) -> Result<()> {
+    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let mut writer = csv::WriterBuilder::new().delimiter(b';').from_path(path)
+        .with_context(|| format!("не удалось открыть CSV для записи {}", path.display()))?;
+    for row in rows { writer.serialize(row).context("ошибка записи строки CSV")?; }
+    writer.flush().with_context(|| format!("не удалось сохранить CSV {}", path.display()))?;
+    Ok(())
+}
+
+fn validate_departments(departments: &[Department]) -> Result<()> {
+    ensure!(!departments.is_empty(), "добавьте хотя бы одно подразделение");
+    let mut ids = BTreeSet::new();
+    for department in departments {
+        ensure!(department.id != 0, "ID подразделения должен быть больше нуля");
+        ensure!(!department.name.trim().is_empty(), "укажите название для подразделения с ID {}", department.id);
+        ensure!(ids.insert(department.id), "ID подразделения {} повторяется", department.id);
+    }
+    Ok(())
+}
+
+fn validate_phones(departments: &[Department], phones: &[Phone]) -> Result<()> {
+    validate_departments(departments)?;
+    ensure!(!phones.is_empty(), "добавьте хотя бы один телефон");
+    let department_ids: BTreeSet<u64> = departments.iter().map(|department| department.id).collect();
+    let mut numbers = BTreeSet::new();
+    for phone in phones {
+        let number = normalize_phone(&phone.number);
+        ensure!(!number.is_empty(), "укажите номер телефона");
+        ensure!(numbers.insert(number.clone()), "номер {number} указан больше одного раза");
+        ensure!(department_ids.contains(&phone.department_id), "номер {} указывает на неизвестное подразделение {}", phone.number, phone.department_id);
+    }
+    Ok(())
 }
 
 fn read_invoice(path: &PathBuf) -> Result<InvoiceCosts> {
@@ -290,14 +535,37 @@ fn parse_money(value: &str) -> Result<i64> {
     Ok((amount * 100.0).round() as i64)
 }
 
+fn fetch_api_reference_counts(base: &str, key: &str) -> Result<ApiReferenceCounts> {
+    ensure!(!base.trim().is_empty(), "укажите URL АТС");
+    ensure!(!key.is_empty(), "укажите API-ключ");
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(8))
+        .build()?;
+    let employees = request_api_collection_count(&client, base, key, "users")?;
+    let phone_numbers = request_api_collection_count(&client, base, key, "telnums")?;
+    Ok(ApiReferenceCounts { employees, phone_numbers })
+}
+
+fn request_api_collection_count(client: &Client, base: &str, key: &str, collection: &str) -> Result<u64> {
+    let url = format!("{}/crmapi/v1/{collection}", base.trim_end_matches('/'));
+    let body: Value = client.get(url).header("X-API-KEY", key)
+        .send()?.error_for_status()?.json().context("ответ API не является JSON")?;
+    let count = body.get("info").and_then(|info| info.get("total")).and_then(Value::as_u64)
+        .or_else(|| body.get("items").and_then(Value::as_array).map(|items| items.len() as u64))
+        .or_else(|| body.as_array().map(|items| items.len() as u64));
+    count.context("в ответе API отсутствует количество записей")
+}
+
 fn request_history(base: &str, key: &str, period: &str, start: Option<&str>, end: Option<&str>) -> Result<Vec<(String, u64)>> {
     ensure!(start.is_some() == end.is_some(), "для произвольного периода нужны обе даты --start и --end");
     let url = format!("{}/crmapi/v1/history/json", base.trim_end_matches('/'));
     let client = Client::builder().timeout(Duration::from_secs(60)).build()?;
     let mut request = client.get(url).header("X-API-KEY", key).query(&[("type", "out")]);
     if let (Some(s), Some(e)) = (start, end) {
-        NaiveDate::parse_from_str(s, "%Y%m%d").context("неверный --start")?;
-        NaiveDate::parse_from_str(e, "%Y%m%d").context("неверный --end")?;
+        let start_date = CalendarDate::strptime("%Y%m%d", s).context("неверный --start")?;
+        let end_date = CalendarDate::strptime("%Y%m%d", e).context("неверный --end")?;
+        ensure!(start_date <= end_date, "дата начала периода не может быть позже даты окончания");
         request = request.query(&[("start", format!("{s}T000000Z")), ("end", format!("{e}T235959Z"))]);
     } else { request = request.query(&[("period", period.to_owned())]); }
     let response = request.send()?.error_for_status().context("ошибка HTTP API истории")?;
@@ -526,5 +794,13 @@ mod tests {
         let mut rows = Vec::new();
         collect_history(&value, &mut rows).unwrap();
         assert_eq!(rows, vec![("70000000001".into(), 65)]);
+    }
+
+    #[test]
+    fn reference_editor_rejects_duplicate_department_ids_and_bad_phone_mappings() {
+        let department = Department { id: 1, name: "A".into(), employees: 1, departments: 1 };
+        assert!(validate_departments(&[department.clone(), department.clone()]).is_err());
+        let phone = Phone { number: "70000000001".into(), department_id: 2, description: String::new() };
+        assert!(validate_phones(&[department], &[phone]).is_err());
     }
 }
