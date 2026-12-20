@@ -1,4 +1,6 @@
 /target/
 /config/departments.csv
 /config/phones.csv
+/configs/domru.json
 /report.csv
+/report.xlsx

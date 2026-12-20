@@ -1,11 +1,12 @@
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use chrono::NaiveDate;
 use clap::Parser;
 use regex::Regex;
 use reqwest::blocking::Client;
 use serde::Deserialize;
 use serde_json::Value;
-use std::{collections::BTreeMap, fs::File, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, fs, path::PathBuf, time::Duration};
+use rust_xlsxwriter::Workbook;
 
 #[derive(Parser)]
 #[command(name = "domru-monthly-report", about = "Monthly Dom.ru telephony cost report")]
@@ -19,8 +20,8 @@ struct Args {
     /// Phone mapping CSV: number,department_id[,description]
     #[arg(long, default_value = "config/phones.csv")]
     phones: PathBuf,
-    /// Output CSV report
-    #[arg(long, default_value = "report.csv")]
+    /// Output Excel report
+    #[arg(long, default_value = "report.xlsx")]
     output: PathBuf,
     /// API period parameter (used unless explicit dates are provided)
     #[arg(long, default_value = "last_month")]
@@ -51,6 +52,14 @@ struct Costs { employees: i64, departments: i64, subscription: i64, calls: i64, 
 #[derive(Default)]
 struct InvoiceCosts { employees: i64, departments: i64, subscription: i64, calls: i64, matched: Vec<String> }
 
+#[derive(Default, Deserialize, serde::Serialize)]
+struct AppSettings {
+    #[serde(default)] api_url: String,
+    #[serde(default)] api_key_protected: String,
+}
+
+const SETTINGS_PATH: &str = "configs/domru.json";
+
 fn main() {
     if std::env::args_os().len() > 1 {
         if let Err(e) = run(Args::parse()) { eprintln!("Ошибка: {e:#}"); std::process::exit(1); }
@@ -60,8 +69,12 @@ fn main() {
 }
 
 fn run(args: Args) -> Result<()> {
-    let api_url = std::env::var("DOMRU_API_URL").context("задайте DOMRU_API_URL (базовый URL АТС)")?;
-    let api_key = std::env::var("DOMRU_API_KEY").context("задайте DOMRU_API_KEY")?;
+    let settings = load_settings()?;
+    let api_url = std::env::var("DOMRU_API_URL").unwrap_or(settings.api_url);
+    let api_key = match std::env::var("DOMRU_API_KEY") {
+        Ok(key) => key,
+        Err(_) => unprotect_key(&settings.api_key_protected).context("нет API-ключа в configs/domru.json")?,
+    };
     run_report(&args, &api_url, &api_key)
 }
 
@@ -95,10 +108,21 @@ struct ReportApp {
 impl Default for ReportApp {
     fn default() -> Self { Self {
         invoice: String::new(), departments: "config/departments.csv".into(), phones: "config/phones.csv".into(),
-        output: "report.csv".into(), api_url: std::env::var("DOMRU_API_URL").unwrap_or_default(),
-        api_key: std::env::var("DOMRU_API_KEY").unwrap_or_default(), period: "last_month".into(),
+        output: "report.xlsx".into(), api_url: String::new(), api_key: String::new(), period: "last_month".into(),
         start: String::new(), end: String::new(), status: String::new(),
-    } }
+    }.with_saved_settings() }
+}
+
+impl ReportApp {
+    fn with_saved_settings(mut self) -> Self {
+        if let Ok(settings) = load_settings() {
+            self.api_url = settings.api_url;
+            self.api_key = unprotect_key(&settings.api_key_protected).unwrap_or_default();
+        }
+        if let Ok(url) = std::env::var("DOMRU_API_URL") { self.api_url = url; }
+        if let Ok(key) = std::env::var("DOMRU_API_KEY") { self.api_key = key; }
+        self
+    }
 }
 
 impl eframe::App for ReportApp {
@@ -116,12 +140,18 @@ impl eframe::App for ReportApp {
             ui.horizontal(|ui| { ui.label("Телефоны"); ui.text_edit_singleline(&mut self.phones); if ui.button("Выбрать…").clicked() {
                 if let Some(p) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).pick_file() { self.phones = p.display().to_string(); }
             }});
-            ui.horizontal(|ui| { ui.label("Отчёт CSV"); ui.text_edit_singleline(&mut self.output); if ui.button("Сохранить как…").clicked() {
-                if let Some(p) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).save_file() { self.output = p.display().to_string(); }
+            ui.horizontal(|ui| { ui.label("Отчёт Excel"); ui.text_edit_singleline(&mut self.output); if ui.button("Сохранить как…").clicked() {
+                if let Some(p) = rfd::FileDialog::new().add_filter("Excel", &["xlsx"]).save_file() { self.output = p.display().to_string(); }
             }});
             ui.separator();
             ui.horizontal(|ui| { ui.label("URL АТС"); ui.text_edit_singleline(&mut self.api_url); });
             ui.horizontal(|ui| { ui.label("API-ключ"); ui.add(egui::TextEdit::singleline(&mut self.api_key).password(true)); });
+            if ui.button("Сохранить URL и зашифрованный ключ").clicked() {
+                self.status = match save_settings(&self.api_url, &self.api_key) {
+                    Ok(()) => format!("Настройки сохранены в {SETTINGS_PATH}; ключ зашифрован Windows DPAPI."),
+                    Err(e) => format!("Не удалось сохранить настройки: {e:#}"),
+                };
+            }
             ui.horizontal(|ui| { ui.label("Период API"); ui.text_edit_singleline(&mut self.period); });
             ui.label("Либо укажите обе даты ниже в формате YYYYMMDD:");
             ui.horizontal(|ui| { ui.label("С"); ui.text_edit_singleline(&mut self.start); ui.label("По"); ui.text_edit_singleline(&mut self.end); });
@@ -144,6 +174,78 @@ fn launch_gui() -> Result<()> {
     let options = eframe::NativeOptions::default();
     eframe::run_native("Dom.ru monthly telephony report", options, Box::new(|_cc| Ok(Box::<ReportApp>::default())))
         .map_err(|e| anyhow!(e.to_string()))
+}
+
+fn load_settings() -> Result<AppSettings> {
+    match fs::read(SETTINGS_PATH) {
+        Ok(bytes) => serde_json::from_slice(&bytes).context("неверный configs/domru.json"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AppSettings::default()),
+        Err(e) => Err(e).context("не удалось прочитать configs/domru.json"),
+    }
+}
+
+fn save_settings(api_url: &str, api_key: &str) -> Result<()> {
+    ensure!(!api_url.trim().is_empty(), "укажите URL АТС");
+    ensure!(!api_key.is_empty(), "укажите API-ключ");
+    let settings = AppSettings { api_url: api_url.trim().to_owned(), api_key_protected: protect_key(api_key)? };
+    fs::create_dir_all("configs")?;
+    fs::write(SETTINGS_PATH, serde_json::to_vec_pretty(&settings)?)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct DataBlob { size: u32, data: *mut u8 }
+
+#[cfg(windows)]
+#[link(name = "Crypt32")]
+unsafe extern "system" {
+    fn CryptProtectData(input: *const DataBlob, description: *const u16, entropy: *const DataBlob,
+        reserved: *mut std::ffi::c_void, prompt: *mut std::ffi::c_void, flags: u32, output: *mut DataBlob) -> i32;
+    fn CryptUnprotectData(input: *const DataBlob, description: *mut *mut u16, entropy: *const DataBlob,
+        reserved: *mut std::ffi::c_void, prompt: *mut std::ffi::c_void, flags: u32, output: *mut DataBlob) -> i32;
+}
+
+#[cfg(windows)]
+#[link(name = "Kernel32")]
+unsafe extern "system" { fn LocalFree(memory: *mut std::ffi::c_void) -> *mut std::ffi::c_void; }
+
+#[cfg(windows)]
+fn protect_key(key: &str) -> Result<String> {
+    let mut source = key.as_bytes().to_vec();
+    let input = DataBlob { size: source.len() as u32, data: source.as_mut_ptr() };
+    let mut output = DataBlob { size: 0, data: std::ptr::null_mut() };
+    let ok = unsafe { CryptProtectData(&input, std::ptr::null(), std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), 1, &mut output) };
+    ensure!(ok != 0, "Windows DPAPI не смог зашифровать ключ");
+    let encrypted = unsafe { std::slice::from_raw_parts(output.data, output.size as usize) }.to_vec();
+    unsafe { LocalFree(output.data.cast()); }
+    Ok(bytes_to_hex(&encrypted))
+}
+
+#[cfg(not(windows))]
+fn protect_key(_key: &str) -> Result<String> { bail!("защита API-ключа через DPAPI доступна в Windows") }
+
+#[cfg(windows)]
+fn unprotect_key(protected: &str) -> Result<String> {
+    ensure!(!protected.is_empty(), "API-ключ ещё не сохранён");
+    let mut source = hex_to_bytes(protected)?;
+    let input = DataBlob { size: source.len() as u32, data: source.as_mut_ptr() };
+    let mut output = DataBlob { size: 0, data: std::ptr::null_mut() };
+    let ok = unsafe { CryptUnprotectData(&input, std::ptr::null_mut(), std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), 1, &mut output) };
+    ensure!(ok != 0, "не удалось расшифровать API-ключ; файл привязан к Windows-пользователю, который его сохранил");
+    let decrypted = unsafe { std::slice::from_raw_parts(output.data, output.size as usize) }.to_vec();
+    unsafe { LocalFree(output.data.cast()); }
+    String::from_utf8(decrypted).context("расшифрованный ключ не является UTF-8")
+}
+
+#[cfg(not(windows))]
+fn unprotect_key(_protected: &str) -> Result<String> { bail!("расшифровка DPAPI доступна в Windows") }
+
+fn bytes_to_hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
+
+fn hex_to_bytes(value: &str) -> Result<Vec<u8>> {
+    ensure!(value.len() % 2 == 0, "неверный формат зашифрованного ключа");
+    (0..value.len()).step_by(2).map(|i| u8::from_str_radix(&value[i..i+2], 16).context("неверный формат зашифрованного ключа")).collect()
 }
 
 
@@ -284,17 +386,30 @@ fn allocate(total: i64, weights: &[u64], weight_sum: u64) -> Vec<i64> {
 }
 
 fn write_report(path: &PathBuf, depts: &[Department], costs: &BTreeMap<u64, Costs>) -> Result<()> {
-    let mut writer = csv::Writer::from_writer(File::create(path)?);
-    writer.write_record(["Подразделение", "Сотрудники, ₽", "Отделы, ₽", "Абонентка, ₽", "Звонки, ₽", "Номера, ₽", "Всего, ₽"])?;
-    for d in depts {
+    let mut workbook = Workbook::new();
+    let worksheet = workbook.add_worksheet();
+    worksheet.set_name("Расходы по отделам")?;
+    let headers = ["Подразделение", "Сотрудники, ₽", "Отделы, ₽", "Абонентка, ₽", "Звонки, ₽", "Номера, ₽", "Всего, ₽"];
+    for (col, value) in headers.iter().enumerate() { worksheet.write_string(0, col as u16, *value)?; }
+    for (index, d) in depts.iter().enumerate() {
         let c = costs.get(&d.id).cloned().unwrap_or_default();
-        writer.write_record([d.name.clone(), money(c.employees), money(c.departments), money(c.subscription), money(c.calls), money(c.numbers), money(c.employees+c.departments+c.subscription+c.calls+c.numbers)])?;
+        let row = index as u32 + 1;
+        worksheet.write_string(row, 0, &d.name)?;
+        for (col, cents) in [c.employees, c.departments, c.subscription, c.calls, c.numbers,
+            c.employees+c.departments+c.subscription+c.calls+c.numbers].iter().enumerate() {
+            worksheet.write_number(row, col as u16 + 1, *cents as f64 / 100.0)?;
+        }
     }
     if let Some(c) = costs.get(&0) {
-        if c.calls != 0 { writer.write_record(vec!["НЕ СОПОСТАВЛЕНО".to_owned(), "0.00".to_owned(), "0.00".to_owned(), "0.00".to_owned(), money(c.calls), "0.00".to_owned(), money(c.calls)])?; }
+        if c.calls != 0 {
+            let row = depts.len() as u32 + 1;
+            worksheet.write_string(row, 0, "НЕ СОПОСТАВЛЕНО")?;
+            worksheet.write_number(row, 4, c.calls as f64 / 100.0)?;
+            worksheet.write_number(row, 6, c.calls as f64 / 100.0)?;
+        }
     }
-    writer.flush()?;
+    worksheet.set_column_width(0, 30)?;
+    for col in 1..=6 { worksheet.set_column_width(col, 16)?; }
+    workbook.save(path)?;
     Ok(())
 }
-
-fn money(cents: i64) -> String { format!("{}.{:02}", cents / 100, cents.abs() % 100) }
