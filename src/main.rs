@@ -1,7 +1,9 @@
+use aes_gcm::{aead::{Aead, KeyInit}, Aes256Gcm, Nonce};
 use anyhow::{anyhow, ensure, Context, Result};
 use chrono::NaiveDate;
 use clap::Parser;
 use regex::Regex;
+use rand::{rngs::OsRng, RngCore};
 use reqwest::blocking::Client;
 use serde::Deserialize;
 use serde_json::Value;
@@ -15,10 +17,10 @@ struct Args {
     #[arg(long)]
     invoice: PathBuf,
     /// Department CSV: id,name,employees,departments
-    #[arg(long, default_value = "config/departments.csv")]
+    #[arg(long, default_value = "configs/departments.csv")]
     departments: PathBuf,
     /// Phone mapping CSV: number,department_id[,description]
-    #[arg(long, default_value = "config/phones.csv")]
+    #[arg(long, default_value = "configs/phones.csv")]
     phones: PathBuf,
     /// Output Excel report
     #[arg(long, default_value = "report.xlsx")]
@@ -50,7 +52,7 @@ struct Phone {
 struct Costs { employees: i64, departments: i64, subscription: i64, calls: i64, numbers: i64 }
 
 #[derive(Default)]
-struct InvoiceCosts { employees: i64, departments: i64, subscription: i64, calls: i64, matched: Vec<String> }
+struct InvoiceCosts { employees: i64, departments: i64, subscription: i64, calls: i64, numbers: i64, matched: Vec<String> }
 
 #[derive(Default, Deserialize, serde::Serialize)]
 struct AppSettings {
@@ -107,7 +109,7 @@ struct ReportApp {
 
 impl Default for ReportApp {
     fn default() -> Self { Self {
-        invoice: String::new(), departments: "config/departments.csv".into(), phones: "config/phones.csv".into(),
+        invoice: String::new(), departments: "configs/departments.csv".into(), phones: "configs/phones.csv".into(),
         output: "report.xlsx".into(), api_url: String::new(), api_key: String::new(), period: "last_month".into(),
         start: String::new(), end: String::new(), status: String::new(),
     }.with_saved_settings() }
@@ -147,7 +149,7 @@ impl eframe::App for ReportApp {
             ui.horizontal(|ui| { ui.label("API-ключ"); ui.add(egui::TextEdit::singleline(&mut self.api_key).password(true)); });
             if ui.button("Сохранить URL и зашифрованный ключ").clicked() {
                 self.status = match save_settings(&self.api_url, &self.api_key) {
-                    Ok(()) => format!("Настройки сохранены в {SETTINGS_PATH}; ключ зашифрован Windows DPAPI."),
+                    Ok(()) => format!("Настройки сохранены в {SETTINGS_PATH}; ключ зашифрован для переносимого конфига."),
                     Err(e) => format!("Не удалось сохранить настройки: {e:#}"),
                 };
             }
@@ -191,53 +193,33 @@ fn save_settings(api_url: &str, api_key: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
-#[repr(C)]
-struct DataBlob { size: u32, data: *mut u8 }
+// Reversible app-level encryption keeps the config portable between machines.
+// Since the key ships in the executable, this hides the API key from casual
+// viewing of the config but is not a security boundary against binary analysis.
+const CONFIG_CIPHER_KEY: &[u8; 32] = b"DomRuMonthlyReportConfigKey2026!";
 
-#[cfg(windows)]
-#[link(name = "Crypt32")]
-unsafe extern "system" {
-    fn CryptProtectData(input: *const DataBlob, description: *const u16, entropy: *const DataBlob,
-        reserved: *mut std::ffi::c_void, prompt: *mut std::ffi::c_void, flags: u32, output: *mut DataBlob) -> i32;
-    fn CryptUnprotectData(input: *const DataBlob, description: *mut *mut u16, entropy: *const DataBlob,
-        reserved: *mut std::ffi::c_void, prompt: *mut std::ffi::c_void, flags: u32, output: *mut DataBlob) -> i32;
-}
-
-#[cfg(windows)]
-#[link(name = "Kernel32")]
-unsafe extern "system" { fn LocalFree(memory: *mut std::ffi::c_void) -> *mut std::ffi::c_void; }
-
-#[cfg(windows)]
 fn protect_key(key: &str) -> Result<String> {
-    let mut source = key.as_bytes().to_vec();
-    let input = DataBlob { size: source.len() as u32, data: source.as_mut_ptr() };
-    let mut output = DataBlob { size: 0, data: std::ptr::null_mut() };
-    let ok = unsafe { CryptProtectData(&input, std::ptr::null(), std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), 1, &mut output) };
-    ensure!(ok != 0, "Windows DPAPI не смог зашифровать ключ");
-    let encrypted = unsafe { std::slice::from_raw_parts(output.data, output.size as usize) }.to_vec();
-    unsafe { LocalFree(output.data.cast()); }
-    Ok(bytes_to_hex(&encrypted))
+    let cipher = Aes256Gcm::new_from_slice(CONFIG_CIPHER_KEY).context("неверный ключ шифрования приложения")?;
+    let mut nonce_bytes = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let ciphertext = cipher.encrypt(Nonce::from_slice(&nonce_bytes), key.as_bytes())
+        .map_err(|_| anyhow!("не удалось зашифровать API-ключ"))?;
+    let mut stored = nonce_bytes.to_vec();
+    stored.extend(ciphertext);
+    Ok(format!("v1:{}", bytes_to_hex(&stored)))
 }
 
-#[cfg(not(windows))]
-fn protect_key(_key: &str) -> Result<String> { Err(anyhow!("защита API-ключа через DPAPI доступна в Windows")) }
-
-#[cfg(windows)]
 fn unprotect_key(protected: &str) -> Result<String> {
     ensure!(!protected.is_empty(), "API-ключ ещё не сохранён");
-    let mut source = hex_to_bytes(protected)?;
-    let input = DataBlob { size: source.len() as u32, data: source.as_mut_ptr() };
-    let mut output = DataBlob { size: 0, data: std::ptr::null_mut() };
-    let ok = unsafe { CryptUnprotectData(&input, std::ptr::null_mut(), std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), 1, &mut output) };
-    ensure!(ok != 0, "не удалось расшифровать API-ключ; файл привязан к Windows-пользователю, который его сохранил");
-    let decrypted = unsafe { std::slice::from_raw_parts(output.data, output.size as usize) }.to_vec();
-    unsafe { LocalFree(output.data.cast()); }
+    let value = protected.strip_prefix("v1:").context("формат ключа устарел или не поддерживается; введите ключ заново и сохраните настройки")?;
+    let stored = hex_to_bytes(value)?;
+    ensure!(stored.len() > 12, "неверный формат зашифрованного ключа");
+    let (nonce_bytes, ciphertext) = stored.split_at(12);
+    let cipher = Aes256Gcm::new_from_slice(CONFIG_CIPHER_KEY).context("неверный ключ шифрования приложения")?;
+    let decrypted = cipher.decrypt(Nonce::from_slice(nonce_bytes), ciphertext)
+        .map_err(|_| anyhow!("не удалось расшифровать API-ключ; введите его заново и сохраните настройки"))?;
     String::from_utf8(decrypted).context("расшифрованный ключ не является UTF-8")
 }
-
-#[cfg(not(windows))]
-fn unprotect_key(_protected: &str) -> Result<String> { Err(anyhow!("расшифровка DPAPI доступна в Windows")) }
 
 fn bytes_to_hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
 
@@ -260,27 +242,42 @@ fn read_invoice(path: &PathBuf) -> Result<InvoiceCosts> {
 }
 
 fn parse_invoice_text(text: &str) -> Result<InvoiceCosts> {
+    let item_re = Regex::new(concat!(
+        r"(?i)Дополнительные IP-адреса|Интернет Базовый Бизнес|",
+        r"Услуги внутризоновой телефонной связи на мобильные номера|",
+        r"Услуги внутризоновой телефонной связи на стационарные номера|",
+        r"Услуги междугородной телефонной связи|Пакет Местных Минут|Пакет Минут|",
+        r"Абонентский номер|Номер телефона\s*\(Облачная телефония\)|",
+        r"Безлимитная запись всех разговоров|Дополнительная группа пользователей|",
+        r"Дополнительные внутренние номера|ОАТС Про|Интеграция с CRM и открытый код API|",
+        r"Алгоритм распред\. звонков"
+    ))?;
     let amount_re = Regex::new(r"(?P<n>[0-9][0-9\s\u{00a0}]*[,\.][0-9]{2})\s*(?:руб\.?|₽)?")?;
     let mut result = InvoiceCosts::default();
-    for line in text.lines() {
-        let lower = line.to_lowercase();
-        let category = if lower.contains("дополнительная группа пользователей") {
-            Some("departments")
-        } else if lower.contains("дополнительные внутренние номера") {
-            Some("employees")
-        } else if ["безлимитная запись", "оатс про", "интеграция с crm", "алгоритм распред"]
-            .iter().any(|s| lower.contains(s)) {
-            Some("subscription")
-        } else if lower.contains("минут") || lower.contains("соединения по сети передачи данных") {
-            Some("calls")
-        } else { None };
-        if let Some(category) = category {
-            if let Some(captures) = amount_re.captures_iter(line).last() {
-                let amount = parse_money(captures.name("n").unwrap().as_str())?;
-                match category { "employees" => result.employees += amount, "departments" => result.departments += amount,
-                    "subscription" => result.subscription += amount, "calls" => result.calls += amount, _ => unreachable!() }
-                result.matched.push(format!("{} | {}", category, line.trim()));
+    let matches: Vec<_> = item_re.find_iter(text).collect();
+    for (index, item) in matches.iter().enumerate() {
+        let segment_end = matches.get(index + 1).map(|next| next.start()).unwrap_or(text.len());
+        let segment = &text[item.start()..segment_end];
+        let label = item.as_str().to_lowercase();
+        let category = if label.starts_with("дополнительная группа") { "departments" }
+            else if label.starts_with("дополнительные внутренние") { "employees" }
+            else if label.starts_with("абонентский номер") || label.starts_with("номер телефона") { "numbers" }
+            else if label.starts_with("безлимитная") || label.starts_with("оатс про")
+                || label.starts_with("интеграция") || label.starts_with("алгоритм") { "subscription" }
+            else if label.starts_with("услуги внутризоновой") || label.starts_with("услуги междугородной")
+                || label.starts_with("пакет минут") || label.starts_with("пакет местных минут") { "calls" }
+            else { continue };
+        if let Some(captures) = amount_re.captures_iter(segment).last() {
+            let amount = parse_money(captures.name("n").unwrap().as_str())?;
+            match category {
+                "employees" => result.employees += amount,
+                "departments" => result.departments += amount,
+                "subscription" => result.subscription += amount,
+                "calls" => result.calls += amount,
+                "numbers" => result.numbers += amount,
+                _ => unreachable!(),
             }
+            result.matched.push(format!("{category} | {}", segment.trim()));
         }
     }
     ensure!(!result.matched.is_empty(), "не удалось распознать подходящие строки счёта; проверьте извлечённый PDF-текст/формат");
@@ -355,9 +352,18 @@ fn calculate(depts: &[Department], phones: &[Phone], invoice: &InvoiceCosts, his
     let map: BTreeMap<String, u64> = phones.iter().map(|p| (normalize_phone(&p.number), p.department_id)).collect();
     let seconds_total: u64 = history.iter().map(|(_, seconds)| seconds).sum();
     ensure!(seconds_total > 0, "API вернул нулевую длительность звонков");
+    let mut phone_counts: BTreeMap<u64, u64> = depts.iter().map(|d| (d.id, 0)).collect();
     for phone in phones {
-        let c = costs.get_mut(&phone.department_id).ok_or_else(|| anyhow!("номер {} указывает на неизвестный department_id {}", phone.number, phone.department_id))?;
-        c.numbers += 16_000; // старое значение: 160 рублей на номер
+        costs.get(&phone.department_id).ok_or_else(|| anyhow!("номер {} указывает на неизвестный department_id {}", phone.number, phone.department_id))?;
+        *phone_counts.get_mut(&phone.department_id).unwrap() += 1;
+    }
+    let mapped_phone_total: u64 = phone_counts.values().sum();
+    if mapped_phone_total == 0 {
+        costs.get_mut(&0).unwrap().numbers = invoice.numbers;
+    } else {
+        let weights: Vec<u64> = depts.iter().map(|d| phone_counts[&d.id]).collect();
+        let shares = allocate(invoice.numbers, &weights, mapped_phone_total);
+        for (d, amount) in depts.iter().zip(shares) { costs.get_mut(&d.id).unwrap().numbers = amount; }
     }
     let mut allocation = Vec::new();
     let mut assigned = 0i64;
@@ -406,12 +412,14 @@ fn write_report(path: &PathBuf, depts: &[Department], invoice: &InvoiceCosts, co
         }
     }
     if let Some(c) = costs.get(&0) {
-        if c.calls != 0 {
+        if c.calls != 0 || c.numbers != 0 {
             let row = depts.len() as u32 + 1;
             worksheet.write_string(row, 0, "НЕ СОПОСТАВЛЕНО")?;
             worksheet.write_number(row, 4, c.calls as f64 / 100.0)?;
-            worksheet.write_number(row, 6, c.calls as f64 / 100.0)?;
+            worksheet.write_number(row, 5, c.numbers as f64 / 100.0)?;
+            worksheet.write_number(row, 6, (c.calls+c.numbers) as f64 / 100.0)?;
             totals.calls += c.calls;
+            totals.numbers += c.numbers;
         }
     }
     let total_row = depts.len() as u32 + 2;
@@ -433,6 +441,7 @@ fn write_report(path: &PathBuf, depts: &[Department], invoice: &InvoiceCosts, co
         ("Группы пользователей / отделы", invoice.departments, totals.departments),
         ("Абонентские услуги", invoice.subscription, totals.subscription),
         ("Минуты / соединения", invoice.calls, totals.calls),
+        ("Номера", invoice.numbers, totals.numbers),
     ];
     let mut invoice_total = 0i64;
     let mut allocated_total = 0i64;
@@ -445,14 +454,12 @@ fn write_report(path: &PathBuf, depts: &[Department], invoice: &InvoiceCosts, co
         invoice_total += *billed; allocated_total += *allocated;
     }
     let row = rows.len() as u32 + 1;
-    check.write_string(row, 0, "ИТОГО по строкам счёта")?;
+    check.write_string(row, 0, "ИТОГО телефонных строк счёта")?;
     check.write_number(row, 1, invoice_total as f64 / 100.0)?;
     check.write_number(row, 2, allocated_total as f64 / 100.0)?;
     check.write_number(row, 3, (invoice_total-allocated_total) as f64 / 100.0)?;
-    check.write_string(row + 1, 0, "Номера по тарифу 160 ₽/номер")?;
-    check.write_number(row + 1, 2, totals.numbers as f64 / 100.0)?;
-    check.write_string(row + 2, 0, "Общий расход отчёта, включая номера")?;
-    check.write_number(row + 2, 2, (allocated_total+totals.numbers) as f64 / 100.0)?;
+    check.write_string(row + 1, 0, "Общий расход отчёта")?;
+    check.write_number(row + 1, 2, (allocated_total) as f64 / 100.0)?;
     check.set_column_width(0, 42)?;
     for col in 1..=3 { check.set_column_width(col, 18)?; }
     workbook.save(path)?;
@@ -473,17 +480,27 @@ mod tests {
     #[test]
     fn invoice_rows_are_selected_and_summed_by_category() {
         let invoice = parse_invoice_text(concat!(
+            "Услуги внутризоновой телефонной связи на мобильные номера 3 215,16\n",
+            "Услуги внутризоновой телефонной связи на стационарные номера 1 016,86\n",
+            "Пакет Минут 22 000,00\n",
+            "Пакет Местных Минут 2 500,00\n",
+            "Услуги междугородной телефонной связи 10 229,96\n",
+            "Абонентский номер 162,67\n",
+            "Номер телефона (Облачная телефония) 3 253,40\n",
+            "Безлимитная запись всех разговоров 1 000,00\n",
             "Дополнительная группа пользователей 900,00\n",
-            "Дополнительные внутренние номера 1 200,50\n",
-            "ОАТС Про 4 500,00\n",
-            "Минуты исходящих соединений 2 300,25\n",
-            "Интернет 999,00\n",
+            "Дополнительные внутренние номера 12 090,00\n",
+            "ОАТС Про 3 108,00\n",
+            "Интеграция с CRM и открытый код API 500,00\n",
+            "Алгоритм распред. звонков 200,00\n",
+            "Интернет Базовый Бизнес 999,00\n",
         )).unwrap();
         assert_eq!(invoice.departments, 90_000);
-        assert_eq!(invoice.employees, 120_050);
-        assert_eq!(invoice.subscription, 450_000);
-        assert_eq!(invoice.calls, 230_025);
-        assert_eq!(invoice.matched.len(), 4);
+        assert_eq!(invoice.employees, 1_209_000);
+        assert_eq!(invoice.subscription, 480_800);
+        assert_eq!(invoice.calls, 3_896_198);
+        assert_eq!(invoice.numbers, 341_607);
+        assert_eq!(invoice.matched.len(), 13);
     }
 
     #[test]
