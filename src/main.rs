@@ -1,3 +1,4 @@
+use chrono::Datelike;
 use aes_gcm::{aead::{Aead, KeyInit}, Aes256Gcm, Nonce};
 use anyhow::{anyhow, ensure, Context, Result};
 use clap::Parser;
@@ -136,7 +137,8 @@ enum EditorTab { #[default] Departments, Phones }
 
 impl Default for ReportApp {
     fn default() -> Self {
-        let today = jiff::Zoned::now().date();
+        let now = chrono::Local::now().date_naive();
+        let today = CalendarDate::new(now.year() as i16, now.month() as i8, now.day() as i8).expect("системная дата должна быть корректной");
         Self {
         invoice: String::new(), departments: "configs/departments.csv".into(), phones: "configs/phones.csv".into(),
         output: "report.xlsx".into(), api_url: String::new(), api_key: String::new(), period: "last_month".into(),
